@@ -1,6 +1,7 @@
 package fixer
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,10 @@ import (
 	"helium-drm-fixer/internal/detector"
 	"helium-drm-fixer/internal/widevine"
 )
+
+type widevineHint struct {
+	Path string `json:"Path"`
+}
 
 func copyDir(src, dest string) error {
 	if err := os.RemoveAll(dest); err != nil {
@@ -35,11 +40,20 @@ func copyDir(src, dest string) error {
 			return os.MkdirAll(targetPath, 0755)
 		}
 
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0644
+		}
+
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(targetPath, data, 0644)
+		return os.WriteFile(targetPath, data, perm)
 	})
 }
 
@@ -159,8 +173,10 @@ func Run(opts Options) error {
 
 	if runtime.GOOS == "linux" {
 		hintFile := filepath.Join(filepath.Dir(heliumWVPath), "latest-component-updated-widevine-cdm")
-		hintData := fmt.Sprintf(`{"Path":"%s"}`, heliumWVPath)
-		if err := os.WriteFile(hintFile, []byte(hintData), 0644); err != nil {
+		hintData, err := json.Marshal(widevineHint{Path: heliumWVPath})
+		if err != nil {
+			log.Warn("Failed to serialize hint file: %v", err)
+		} else if err := os.WriteFile(hintFile, hintData, 0644); err != nil {
 			log.Warn("Failed to write hint file: %v", err)
 		}
 		log.Info("Wrote hint file: %s", hintFile)
@@ -197,24 +213,8 @@ func IsFixNeeded(opts Options) (bool, string, error) {
 		if err != nil {
 			return true, "Helium user data directory not initialized", nil
 		}
-		wvBase := filepath.Join(userDataDir, "WidevineCdm")
-		entries, err := os.ReadDir(wvBase)
-		if err != nil || len(entries) == 0 {
-			return true, "WidevineCdm directory missing in Helium user data", nil
-		}
-		hasManifest := false
-		for _, e := range entries {
-			if e.IsDir() {
-				if _, err := os.Stat(filepath.Join(wvBase, e.Name(), "manifest.json")); err == nil {
-					hasManifest = true
-					break
-				}
-			}
-		}
-		if !hasManifest {
-			return true, "manifest.json missing in Helium WidevineCdm", nil
-		}
-		return false, "Helium already has WidevineCdm configured", nil
+		needed, reason := checkLinuxWidevine(userDataDir)
+		return needed, reason, nil
 	}
 
 	heliumWVPath := filepath.Join(heliumVersionPath, "WidevineCdm")
@@ -224,4 +224,29 @@ func IsFixNeeded(opts Options) (bool, string, error) {
 	}
 
 	return false, fmt.Sprintf("WidevineCdm is present in active Helium version (%s)", filepath.Base(heliumVersionPath)), nil
+}
+
+func checkLinuxWidevine(userDataDir string) (bool, string) {
+	wvBase := filepath.Join(userDataDir, "WidevineCdm")
+	entries, err := os.ReadDir(wvBase)
+	if err != nil || len(entries) == 0 {
+		return true, "WidevineCdm directory missing in Helium user data"
+	}
+
+	hintFile := filepath.Join(wvBase, "latest-component-updated-widevine-cdm")
+	hintBytes, err := os.ReadFile(hintFile)
+	if err != nil {
+		return true, "WidevineCdm hint file missing in Helium user data"
+	}
+
+	var hint widevineHint
+	if err := json.Unmarshal(hintBytes, &hint); err != nil || hint.Path == "" {
+		return true, "WidevineCdm hint file invalid in Helium user data"
+	}
+
+	if info, err := os.Stat(filepath.Join(hint.Path, "manifest.json")); err != nil || info.IsDir() {
+		return true, "manifest.json missing in Helium WidevineCdm"
+	}
+
+	return false, "Helium already has WidevineCdm configured"
 }

@@ -327,6 +327,10 @@ func FindHeliumVersionPath(log Logger) (string, error) {
 		return "", err
 	}
 
+	return resolveVersionDir(basePath, runtime.GOOS, log)
+}
+
+func resolveVersionDir(basePath, goos string, log Logger) (string, error) {
 	log.Info("Scanning for Helium version folders in: %s", basePath)
 	entries, err := os.ReadDir(basePath)
 	if err != nil {
@@ -342,6 +346,14 @@ func FindHeliumVersionPath(log Logger) (string, error) {
 	}
 
 	if len(versionFolders) == 0 {
+		// Linux system installs (e.g. /opt/helium-browser-bin) store the helium binary
+		// directly in the base directory without numeric version subfolders.
+		if goos == "linux" {
+			if _, err := os.Stat(filepath.Join(basePath, "helium")); err == nil {
+				log.Info("Using flat Linux Helium installation: %s", basePath)
+				return basePath, nil
+			}
+		}
 		return "", errors.New("no valid Helium version folder found")
 	}
 
@@ -351,7 +363,7 @@ func FindHeliumVersionPath(log Logger) (string, error) {
 	})
 
 	latestVersion := versionFolders[0]
-	if runtime.GOOS == "darwin" {
+	if goos == "darwin" {
 		versionPath := filepath.Join(basePath, latestVersion, "Libraries")
 		log.Info("Found Helium version folder: %s", versionPath)
 		return versionPath, nil
@@ -399,17 +411,42 @@ func ResolveHeliumVersionPath(customPath string, log Logger) (string, error) {
 
 func findHeliumLinuxInstall(log Logger) (string, error) {
 	var candidates []string
+	seen := make(map[string]bool)
+	addCandidate := func(dir string) {
+		if dir == "" || seen[dir] {
+			return
+		}
+		seen[dir] = true
+		candidates = append(candidates, dir)
+	}
+
+	for _, name := range []string{"helium-browser", "helium"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if resolved, err := filepath.EvalSymlinks(p); err == nil {
+				addCandidate(filepath.Dir(resolved))
+			} else {
+				addCandidate(filepath.Dir(p))
+			}
+		}
+	}
 
 	for _, bin := range []string{"/usr/bin/helium-browser", "/usr/bin/helium"} {
 		resolved, err := filepath.EvalSymlinks(bin)
 		if err != nil {
 			continue
 		}
-		dir := filepath.Dir(resolved)
-		candidates = append(candidates, dir)
+		addCandidate(filepath.Dir(resolved))
 	}
 
-	candidates = append(candidates, "/opt/helium-browser-bin")
+	for _, dir := range []string{
+		"/opt/helium-browser-bin",
+		"/opt/helium-browser",
+		"/opt/helium",
+		"/usr/lib/helium-browser",
+		"/usr/lib/helium",
+	} {
+		addCandidate(dir)
+	}
 
 	for _, candidate := range candidates {
 		log.Info("Checking Linux Helium system path: %s", candidate)
