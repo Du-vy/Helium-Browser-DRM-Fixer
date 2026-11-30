@@ -113,6 +113,18 @@ Administrator terminal and a directory only administrators can modify, since the
 service runs as LocalSystem. On macOS/Linux, install as your normal user, **not
 with `sudo`**. No interactive setup prompt is needed.
 
+> **macOS 13+ (Ventura or later):** modifying `Helium.app` requires the
+> **App Management** permission. On first use, macOS may notify you that the
+> fixer was prevented from modifying apps; opening that notification only takes
+> you to *System Settings → Privacy & Security → App Management*. Add and enable
+> the installed executable (and/or the terminal app you launch the CLI from),
+> then restart the process. For the background service, run
+> `"$HOME/Library/Application Support/helium-drm-fixer/bin/helium-drm-fixer" service restart`.
+>
+> macOS applies a newly granted permission only to newly launched processes, so
+> an already-running service keeps failing until it is restarted. `sudo` does
+> not grant App Management permission.
+
 **Existing service (including one pointing to Downloads)?** Run `service uninstall`
 first, then `service install` from the new download and `service start`. Existing
 files are never overwritten: if the target executable already exists, run
@@ -126,7 +138,7 @@ afterwards; do not delete the installation directory if it contains other files.
 
 ### Service Memory Optimization
 - **Windows**: The service uses native Win32 working-set trimming (`SetProcessWorkingSetSize`) combined with Go runtime memory limits, dropping idle memory usage to **under 1 MB** (~0.4 - 0.6 MB in real-world testing) at **0% CPU**.
-- **Linux & macOS**: Installs cleanly in user-space (`systemd --user` on Linux, `LaunchAgent` on macOS) without requiring root privileges.
+- **Linux & macOS**: Installs cleanly in user-space (`systemd --user` on Linux, `LaunchAgent` on macOS) without requiring root privileges. On macOS 13+, approving the App Management permission still requires an administrator password.
 
 ## Updating
 
@@ -184,14 +196,29 @@ You can also pass custom paths manually if needed:
 ### "Helium browser not found"
 Ensure Helium is installed. Download from [https://helium.computer/](https://helium.computer/). On Linux, launch it at least once before running the tool.
 
-### "Failed to copy WidevineCdm"
-Make sure you have write permissions to the Helium application directory. On macOS you may need `sudo`.
+### "Failed to copy WidevineCdm" (permission denied)
+Make sure you have write permissions to the Helium application directory.
+
+On macOS 13+, this usually means the fixer lacks **App Management** permission:
+
+1. Open *System Settings → Privacy & Security → App Management* (or **Full Disk
+   Access**, which also grants app management).
+2. Add and enable the fixer executable (the installed copy under
+   `~/Library/Application Support/helium-drm-fixer/bin/`) and/or the terminal
+   app you launch it from.
+3. Quit and reopen the process so macOS applies the permission. For the
+   background service, run `helium-drm-fixer service restart` using the installed
+   executable path.
+
+`sudo` does **not** bypass App Management and is not required.
 
 ### "Failed to re-sign Helium.app" (macOS)
-Run with `sudo` or manually execute:
+Grant the terminal (or the fixer executable) App Management permission as
+described above, then run:
 ```bash
-sudo codesign --force --deep --sign - "/Applications/Helium.app"
+codesign --force --deep --sign - "/Applications/Helium.app"
 ```
+Do not use `sudo`; it does not bypass macOS privacy controls.
 
 ## Project Structure
 

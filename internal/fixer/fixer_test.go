@@ -2,9 +2,13 @@ package fixer
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -69,6 +73,46 @@ func copyDirFixture(t *testing.T) (src, dest string) {
 	}
 
 	return src, dest
+}
+
+func TestIsPermissionError(t *testing.T) {
+	testCases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil error", nil, false},
+		{"wrapped fs.ErrPermission", fmt.Errorf("write failed: %w", fs.ErrPermission), true},
+		{"codesign output", errors.New("exit status 1: target file is not writable: Operation not permitted"), true},
+		{"permission denied output", errors.New("permission denied"), true},
+		{"unrelated error", errors.New("no such file or directory"), false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsPermissionError(tc.err); got != tc.want {
+				t.Fatalf("IsPermissionError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPermissionHint(t *testing.T) {
+	hint := PermissionHint(fs.ErrPermission)
+
+	if runtime.GOOS != "darwin" {
+		if hint != "" {
+			t.Fatalf("expected no permission hint on %s, got %q", runtime.GOOS, hint)
+		}
+		return
+	}
+
+	if hint == "" {
+		t.Fatal("expected a permission hint on macOS")
+	}
+	if !strings.Contains(hint, "App Management") {
+		t.Fatalf("permission hint does not mention App Management: %q", hint)
+	}
 }
 
 func TestCheckLinuxWidevine(t *testing.T) {

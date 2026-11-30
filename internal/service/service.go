@@ -113,6 +113,9 @@ func (p *program) checkAndFix() {
 	if err := fixer.Run(fixOpts); err != nil {
 		if p.logger != nil {
 			_ = p.logger.Errorf("DRM fix failed: %v", err)
+			if hint := fixer.PermissionHint(err); hint != "" {
+				_ = p.logger.Warning(hint)
+			}
 		}
 	} else {
 		if p.logger != nil {

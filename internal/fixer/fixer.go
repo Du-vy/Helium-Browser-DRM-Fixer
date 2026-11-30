@@ -2,11 +2,14 @@ package fixer
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"helium-drm-fixer/internal/detector"
 	"helium-drm-fixer/internal/widevine"
@@ -18,11 +21,11 @@ type widevineHint struct {
 
 func copyDir(src, dest string) error {
 	if err := os.RemoveAll(dest); err != nil {
-		return fmt.Errorf("failed to remove destination: %w", err)
+		return fmt.Errorf("failed to remove destination %q: %w", dest, err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-		return fmt.Errorf("failed to create parent directory: %w", err)
+		return fmt.Errorf("failed to create parent directory for %q: %w", dest, err)
 	}
 
 	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
@@ -37,7 +40,10 @@ func copyDir(src, dest string) error {
 		targetPath := filepath.Join(dest, relPath)
 
 		if d.IsDir() {
-			return os.MkdirAll(targetPath, 0755)
+			if err := os.MkdirAll(targetPath, 0755); err != nil {
+				return fmt.Errorf("failed to create directory %q: %w", targetPath, err)
+			}
+			return nil
 		}
 
 		info, err := d.Info()
@@ -51,9 +57,12 @@ func copyDir(src, dest string) error {
 
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to read %q: %w", path, err)
 		}
-		return os.WriteFile(targetPath, data, perm)
+		if err := os.WriteFile(targetPath, data, perm); err != nil {
+			return fmt.Errorf("failed to write %q: %w", targetPath, err)
+		}
+		return nil
 	})
 }
 
@@ -61,16 +70,72 @@ func resignHeliumApp() error {
 	heliumPath := "/Applications/Helium.app"
 
 	cmd := exec.Command("xattr", "-cr", heliumPath)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to clear extended attributes: %w", err)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return commandError("failed to clear extended attributes", err, out)
 	}
 
 	cmd = exec.Command("codesign", "--force", "--deep", "--sign", "-", heliumPath)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to re-sign Helium.app: %w", err)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return commandError("failed to re-sign Helium.app", err, out)
 	}
 
 	return nil
+}
+
+func commandError(action string, err error, output []byte) error {
+	if detail := strings.TrimSpace(string(output)); detail != "" {
+		return fmt.Errorf("%s: %w: %s", action, err, detail)
+	}
+	return fmt.Errorf("%s: %w", action, err)
+}
+
+// IsPermissionError reports whether err was caused by the operating system
+// denying access. On macOS, modifying an app in /Applications typically fails
+// this way when the process lacks App Management (or Full Disk Access)
+// permission.
+func IsPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"operation not permitted",
+		"permission denied",
+		"not authorized",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// PermissionHint returns actionable macOS advice for permission errors. It
+// returns "" on other platforms or when err is not permission-related.
+func PermissionHint(err error) string {
+	if runtime.GOOS != "darwin" || !IsPermissionError(err) {
+		return ""
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		exe = "helium-drm-fixer"
+	}
+
+	return fmt.Sprintf(`macOS blocked the operation. This usually means the fixer lacks
+App Management (or Full Disk Access) permission.
+Grant it to this executable and/or the terminal app you run it from:
+  System Settings > Privacy & Security > App Management
+
+Then quit and reopen the fixer (and your terminal app) so macOS applies
+the permission. If it runs as the background service, restart the service:
+  "%s" service restart
+
+Note: sudo does not grant App Management permission and is not required.`, exe)
 }
 
 // Run executes the DRM fix workflow according to the provided Options.
@@ -166,6 +231,9 @@ func Run(opts Options) error {
 
 	if err := copyDir(chromeWVPath, heliumWVPath); err != nil {
 		fmt.Printf("%s✗%s\n", ColorRed, ColorReset)
+		if hint := PermissionHint(err); hint != "" {
+			fmt.Printf("\n%s⚠️  %s%s\n\n", ColorYellow, hint, ColorReset)
+		}
 		return fmt.Errorf("failed to copy WidevineCdm: %w", err)
 	}
 
@@ -187,11 +255,16 @@ func Run(opts Options) error {
 
 		if err := resignHeliumApp(); err != nil {
 			fmt.Printf("%s✗%s\n", ColorRed, ColorReset)
-			fmt.Printf("\n%s⚠️  You may need to run with sudo, or manually run:%s\n", ColorYellow, ColorReset)
-			fmt.Printf("%s   codesign --force --deep --sign - \"/Applications/Helium.app\"%s\n\n", ColorDim, ColorReset)
-		} else {
-			fmt.Printf("%s✓%s\n", ColorGreen, ColorReset)
+			if hint := PermissionHint(err); hint != "" {
+				fmt.Printf("\n%s⚠️  %s%s\n\n", ColorYellow, hint, ColorReset)
+			} else {
+				fmt.Printf("\n%s⚠️  Re-signing failed. After fixing the cause, run:%s\n", ColorYellow, ColorReset)
+				fmt.Printf("%s   codesign --force --deep --sign - \"/Applications/Helium.app\"%s\n\n", ColorDim, ColorReset)
+			}
+			return fmt.Errorf("failed to re-sign Helium.app: %w", err)
 		}
+
+		fmt.Printf("%s✓%s\n", ColorGreen, ColorReset)
 	}
 
 	fmt.Printf("\n%s✅ Done! Restart Helium browser for DRM to work.%s\n\n", ColorBold+ColorGreen, ColorReset)
